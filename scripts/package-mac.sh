@@ -39,8 +39,17 @@ if [ -n "${MACOS_CERTS_P12:-}" ]; then
             security import "$TMP/$ca.cer" -k "$KC" >/dev/null 2>&1 || true
         fi
     done
-    printf '%s' "$MACOS_CERTS_P12" | base64 --decode > "$TMP/certs.p12"
-    security import "$TMP/certs.p12" -k "$KC" -P "${MACOS_CERTS_PASSWORD:-}" -T /usr/bin/codesign -T /usr/bin/pkgbuild -T /usr/bin/productsign
+    if [ -z "${MACOS_CERTS_PASSWORD:-}" ]; then
+        echo "::error::The MACOS_CERTS_PASSWORD secret is missing (or empty): the certificates can't be opened without it."
+        exit 1
+    fi
+    # (Spaces or line breaks picked up when pasting the secret are dropped.)
+    printf '%s' "$MACOS_CERTS_P12" | tr -d ' \r\n\t' | base64 --decode > "$TMP/certs.p12"
+    echo "Certificate file: $(wc -c < "$TMP/certs.p12" | tr -d ' ') bytes"
+    if ! security import "$TMP/certs.p12" -k "$KC" -f pkcs12 -P "$MACOS_CERTS_PASSWORD" -T /usr/bin/codesign -T /usr/bin/pkgbuild -T /usr/bin/productsign; then
+        echo "::error::The certificates could not be opened: the MACOS_CERTS_P12 secret is not a complete .p12 export, or MACOS_CERTS_PASSWORD is not its password."
+        exit 1
+    fi
     rm -f "$TMP/certs.p12"
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" >/dev/null
     # shellcheck disable=SC2046
@@ -55,7 +64,12 @@ if [ -n "${MACOS_CERTS_P12:-}" ]; then
     fi
     echo "Signing as: $APP_ID"
     [ -n "$INST_ID" ] && echo "Installer signed as: $INST_ID"
-    if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then NOTARIZE=1; fi
+    if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+        NOTARIZE=1
+    else
+        echo "::error::Signing works, but notarizing needs all three of APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD as repository secrets."
+        exit 1
+    fi
 fi
 
 # Sends a file to Apple and waits for the verdict; prints Apple's log and stops the build if refused.
