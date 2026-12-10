@@ -1,0 +1,5 @@
+Built from 8ca0ec2b1b8bf48a76f485b5d756c5a4b6a5d9d9 on Thu Dec 10 03:54:55 UTC 2026
+Lathe 0.16.1
+App and disk image signed: Developer ID Application: JEREMY RICCI MILLER (H84M39KSWX)
+Notarized by Apple and stapled: app, disk image
+Installer package: unsigned (needs a Developer ID Installer certificate)
