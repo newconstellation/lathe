@@ -34,6 +34,8 @@ jobs:
 
       - name: Crash backtrace (only when a test failed)
         if: failure()
+        timeout-minutes: 15
+        continue-on-error: true
         run: |
           for name in lathe_render_tests lathe_batch_tests lathe_ui_tests; do
             T=$(find build -name "$name" -type f -perm -u+x | grep Release | head -1)
