@@ -228,6 +228,36 @@ TPDF dither (flat, light or strong noise shaping) → 16-bit.
   - the plugin buttons sit directly under the plugin list, with a labelled "Problems & notes" box
     below.
 
+## Analyse, rebuilt (v0.17)
+
+Analyse (Cmd+Shift+A) is now a working tool: every finding comes with its fix, and the window
+shows the whole album at a glance.
+
+- **Findings, each with its fix.**
+  - True-peak overs and clipping: **Lower Master** by exactly enough for -1 dBTP. This is a new
+    master trim after the plugins, in playback and every export, with Reset beside it.
+  - Recording faults and clicks: **Repair** opens the Repair window with all of them listed.
+  - A region starting or ending with no fade: **Fade 2 ms**.
+  - DC offset: **Restore...** opens Restore Region on it.
+  - Anything can be **dismissed** ("I meant that"); dismissals are kept with the session and
+    survive analysing again. Show dismissed brings them back.
+- **New checks:** heavy limiting (peak-to-loudness), a limiter held at the ceiling, low end out of
+  phase below 150 Hz, left / right imbalance, abrupt starts and ends, noise in the quiet ends of
+  tracks, recording faults (repeated audio) and clicks in the sources, and suspicious source files:
+  a 24-bit or float file holding only 16-bit audio, a 96 kHz file with nothing above 20 kHz, and
+  the 16 kHz cutoff of something that has been through MP3 or AAC.
+- **Album consistency:** each track against the rest of the album (loudness, density, low end,
+  top end), and against the reference tracks if you have any.
+- **The window:** headline numbers; Findings; a sortable **Tracks** table (loudness, LRA, true
+  peak, peak-to-loudness, low end, top end, balance, low-end correlation, head and tail silence,
+  gap noise, outliers in yellow); **Graphs** of short-term loudness against the unprocessed mix,
+  peak-to-loudness, correlation and a spectrogram (click to go there); and **What the mastering
+  did**: loudness, range and density change per track and the average EQ the chain applied.
+- **Analyse In-Out** (Cmd+Option+Shift+A) checks just the In-Out.
+- **Keep up to date:** after an edit, a pause of a few seconds with nothing playing brings an
+  open Analysis window up to date in the background. Anything you do (play, click, a key) stops
+  it straight away.
+
 ## Signed and notarized installers (v0.16.1)
 
 - Lathe now comes as a disk image (open it, drag Lathe to Applications) and as an installer

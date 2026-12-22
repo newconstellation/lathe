@@ -15,6 +15,8 @@
 #include "RecentSessions.h"
 #include "Repair.h"
 #include "RepairPanel.h"
+#include "AnalysisPanel.h"
+#include "AnalysisExtras.h"
 #include "Commands.h"
 #include "EditPanels.h"
 #include "Exporter.h"
@@ -158,7 +160,28 @@ private:
     void applyFollowRate();
     void saveKeyMappings();
     void openRegionFx(int regionId);
-    void runAnalysis();
+    void runAnalysis(bool inOutOnly = false);
+    // ---- 0.17: analysis
+    struct AnalysisOutcome;
+    std::function<void(std::function<bool(double)>)> analysisWork(std::shared_ptr<AnalysisOutcome> out, juce::Range<double> range);
+    void applyAnalysis(const AnalysisOutcome& o);
+    void refreshAnalysisPanel();
+    juce::String fixLabel(const dsp::Problem& p) const;
+    void fixFinding(const dsp::Problem& p);
+    void dismissFinding(const dsp::Problem& p, bool dismiss);
+    void stopBackgroundAnalysis();
+    void maybeRefreshAnalysis();
+    double overTrimNeeded() const;
+    const Region* audibleRegionAt(double t, bool edgeOnly, double tolerance, bool* atStart = nullptr) const;
+    void mouseDown(const juce::MouseEvent&) override;
+    juce::Range<double> analysisRange_;
+    juce::Component::SafePointer<AnalysisPanel> analysisPanel_;
+    std::map<juce::String, dsp::ReferenceProfile> analysisRefs_;   // by file path and date
+    bool keepAnalysisFresh_ = true;
+    juce::uint32 lastEditMs_ = 0;
+    struct BackgroundAnalysis;
+    std::unique_ptr<BackgroundAnalysis> bgAnalysis_;
+    int bgGeneration_ = 0;
     void openDdpPlayer();
     void showRecordDialog();
     void showControlSurfaces();

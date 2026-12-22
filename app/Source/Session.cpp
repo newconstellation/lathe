@@ -1414,6 +1414,12 @@ juce::var Session::toVar() const {
     for (auto& n : gainNodes) gl.add(juce::Array<juce::var>{n.id, n.t, n.db, n.group, n.locked});
     root->setProperty("gainNodes", gl);
     root->setProperty("gainBypass", gainBypass);
+    if (std::abs(masterTrimDb) > 1e-9) root->setProperty("masterTrimDb", masterTrimDb);
+    if (!dismissedFindings.isEmpty()) {
+        juce::Array<juce::var> a;
+        for (auto& k : dismissedFindings) a.add(k);
+        root->setProperty("dismissedFindings", a);
+    }
     root->setProperty("lockGain", lockGain);
     juce::Array<juce::var> off;
     for (int l : lanesOff) off.add(l);
@@ -1674,6 +1680,10 @@ bool Session::fromVar(const juce::var& v, juce::String& error) {
             }
     sortGainNodes();
     gainBypass = bool(v.getProperty("gainBypass", false));
+    masterTrimDb = juce::jlimit(-24.0, 6.0, double(v.getProperty("masterTrimDb", 0.0)));
+    dismissedFindings.clear();
+    if (auto* arr = v["dismissedFindings"].getArray())
+        for (auto& k : *arr) dismissedFindings.addIfNotAlreadyThere(k.toString());
     lockGain = bool(v.getProperty("lockGain", false));
     if (auto* arr = v["lanesOff"].getArray())
         for (auto& l : *arr) lanesOff.addIfNotAlreadyThere(int(l));

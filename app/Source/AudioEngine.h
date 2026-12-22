@@ -99,6 +99,8 @@ public:
 
     // Rebuilds the playback source from the session. Keeps position and play state.
     void loadSession(const Session& s);
+    // Gain after the master chain (dB), for playback; exports read the session's own value.
+    void setMasterTrimDb(double db) { masterTrim_ = float(std::pow(10.0, db / 20.0)); }
 
     void play();
     void stop();
@@ -433,6 +435,7 @@ private:
     juce::AudioBuffer<float> sourceBuf_;
     std::atomic<int> playChannels_{2};
     std::atomic<bool> surround_{false};   // 5.1 programme: the (stereo) master chain is bypassed
+    std::atomic<float> masterTrim_{1.0f};
     std::atomic<bool> hearSource_{false};
     float srcMix_ = 0.0f;   // audio thread only: 0 = destination, 1 = source
     PluginHost host_;

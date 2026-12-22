@@ -201,7 +201,8 @@ void Timeline::setAnalysis(std::shared_ptr<const dsp::AnalysisResult> processed,
 int Timeline::problemAt(juce::Point<int> p) const {
     if (!an_ || p.y >= kRuler) return -1;
     for (size_t i = 0; i < an_->problems.size(); ++i)
-        if (std::abs(timeToX(an_->problems[i].start) - float(p.x)) < 6) return int(i);
+        if (!s_.dismissedFindings.contains(juce::String(an_->problems[i].key())) && std::abs(timeToX(an_->problems[i].start) - float(p.x)) < 6)
+            return int(i);
     return -1;
 }
 
@@ -219,13 +220,14 @@ void Timeline::paintLoudness(juce::Graphics& g) {
     g.setFont(10.0f);
     g.drawText(juce::String(s_.loudnessTarget, 0) + " LUFS target", getWidth() - 120, int(ty) - 13, 116, 12, juce::Justification::right);
 
-    auto curve = [&](const dsp::LoudnessMap& m, juce::Colour c, float width, bool dashed) {
+    auto curve = [&](const dsp::AnalysisResult& res, juce::Colour c, float width, bool dashed) {
+        const auto& m = res.map;
         if (m.shortTerm.empty()) return;
         juce::Path p;
         bool started = false;
         // Sample the map per pixel column so long programmes stay cheap to draw.
         for (int x = 0; x < getWidth(); x += 2) {
-            double t = xToTime(float(x));
+            double t = xToTime(float(x)) - res.offset;   // (an In-Out analysis starts part-way)
             if (t < 0 || t > double(m.shortTerm.size()) * m.hopSec) { started = false; continue; }
             float v = float(m.valueAt(m.shortTerm, t));
             if (v < lo - 10) { started = false; continue; }
@@ -243,15 +245,15 @@ void Timeline::paintLoudness(juce::Graphics& g) {
             g.strokePath(p, juce::PathStrokeType(width));
         }
     };
-    if (raw_) curve(raw_->map, colours::text.withAlpha(0.35f * alpha), 1.0f, true);
-    curve(an_->map, colours::envelope.withAlpha(0.9f * alpha), 1.6f, false);
+    if (raw_) curve(*raw_, colours::text.withAlpha(0.35f * alpha), 1.0f, true);
+    curve(*an_, colours::envelope.withAlpha(0.9f * alpha), 1.6f, false);
 
     // Per-track integrated loudness and true peak.
     g.setFont(11.0f);
     for (size_t i = 0; i < an_->tracks.size(); ++i) {
         auto& t = an_->tracks[i];
         float x = timeToX(t.start);
-        if (x > getWidth() || timeToX(t.end) < 0) continue;
+        if (t.end - t.start < 0.5 || x > getWidth() || timeToX(t.end) < 0) continue;
         juce::String txt = std::isfinite(t.lufs) ? juce::String(t.lufs, 1) + " LUFS" : juce::String("--");
         if (std::isfinite(t.truePeakDb)) txt << "  " << juce::String(t.truePeakDb, 1) << " dBTP";
         g.setColour(colours::bg.withAlpha(0.7f));
@@ -636,7 +638,7 @@ void Timeline::paint(juce::Graphics& g) {
     if (an_ && showLoudness_)
         for (auto& p : an_->problems) {
             float x = timeToX(p.start);
-            if (x < -6 || x > getWidth() + 6) continue;
+            if (x < -6 || x > getWidth() + 6 || s_.dismissedFindings.contains(juce::String(p.key()))) continue;
             juce::Path tri;
             tri.addTriangle(x - 5, 2, x + 5, 2, x, 11);
             g.setColour((p.severe ? colours::error : colours::accent).withAlpha(stale_ ? 0.4f : 1.0f));

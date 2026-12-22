@@ -16,6 +16,7 @@ class MasterStream {
 public:
     MasterStream(AudioEngine& e, const Session& s, const ExportSettings& es, double outRate, double startSec = 0)
         : engine_(e), renderer_(e.formats()), runPlugins_(es.runPlugins) {
+        trim_ = es.runPlugins ? std::pow(10.0, s.masterTrimDb / 20.0) : 1.0;   // (the unprocessed mix has no master stage)
         projRate_ = s.effectiveRate();
         outRate_ = outRate;
         engine_.suspendForOffline(true);
@@ -56,6 +57,8 @@ public:
         while (int(pend_[0].size()) - pendPos_ < n) {
             if (!renderer_.render(buf_, 0, kBlock)) { err = renderer_.lastError(); return false; }
             if (runPlugins_) engine_.chain().process(buf_, 0, kBlock, anchors_.getRawDataPointer(), anchors_.size());
+            if (trim_ != 1.0)
+                for (int ch = 0; ch < 2; ++ch) juce::FloatVectorOperations::multiply(buf_.getWritePointer(ch), trim_, kBlock);
             int skip = juce::jmin(latency_, kBlock);   // plugin delay compensation
             latency_ -= skip;
             int n0 = kBlock - skip;
@@ -86,6 +89,7 @@ private:
     AudioEngine& engine_;
     ProgramRenderer renderer_;
     bool runPlugins_;
+    double trim_ = 1.0;
     juce::Array<int> anchors_;
     bool blocked_ = false;
     double projRate_ = 44100, outRate_ = 44100;
@@ -425,15 +429,19 @@ juce::String Exporter::exportRangeWav(const Session& s, const juce::File& file, 
 }
 
 juce::String Exporter::analyseProgram(const Session& s, const ExportSettings& es, const Keep& keep, dsp::AnalysisResult& processed,
-                                      dsp::AnalysisResult* raw) {
+                                      dsp::AnalysisResult* raw, juce::Range<double> range) {
+    const double a = range.isEmpty() ? 0.0 : juce::jlimit(0.0, s.end(), range.getStart());
+    const double b = range.isEmpty() ? s.end() : juce::jlimit(a, s.end(), range.getEnd());
+    if (b - a < 0.5) return "Mark an In-Out at least half a second long to analyse.";
+    // Tracks as they fall inside the stretch, counted from its start.
     std::vector<std::pair<double, double>> ranges;
-    for (auto& r : s.trackRanges()) ranges.push_back({r.getStart(), r.getEnd()});
-    const juce::int64 total = juce::int64(std::ceil(s.end() * cd::kSampleRate));
+    for (auto& r : s.trackRanges()) ranges.push_back({juce::jlimit(0.0, b - a, r.getStart() - a), juce::jlimit(0.0, b - a, r.getEnd() - a)});
+    const juce::int64 total = juce::int64(std::ceil((b - a) * cd::kSampleRate));
     const int passes = raw ? 2 : 1;
     for (int pass = 0; pass < passes; ++pass) {
         ExportSettings e = es;
         e.runPlugins = pass == 0 ? es.runPlugins : false;
-        MasterStream ms(engine_, s, e, cd::kSampleRate);
+        MasterStream ms(engine_, s, e, cd::kSampleRate, a);
         dsp::ProgramAnalyzer an;
         an.prepare(cd::kSampleRate, ranges);
         std::vector<double> l(4096), r(4096);
@@ -445,7 +453,9 @@ juce::String Exporter::analyseProgram(const Session& s, const ExportSettings& es
             pos += n;
             if (!keep((pass + double(pos) / double(total)) / passes)) return "Cancelled.";
         }
-        (pass == 0 ? processed : *raw) = an.finish();
+        auto& out = pass == 0 ? processed : *raw;
+        out = an.finish();
+        if (a > 0) out.shift(a);
     }
     return {};
 }

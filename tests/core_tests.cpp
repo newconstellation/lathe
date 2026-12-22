@@ -10,6 +10,7 @@
 #include "../core/doc/Pdf.h"
 
 #include <cmath>
+#include <set>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -393,6 +394,80 @@ static std::vector<double> music(int n, double fs, unsigned seed) {
         x[size_t(i)] = v;
     }
     return x;
+}
+
+static void testAnalyzerChecks() {
+    // Three 25 s tracks of music-like sound:
+    //  track 1: starts with no fade (abrupt start at 0); 5-7 s a 60 Hz tone out of phase between L and R
+    //  track 2: driven hard into a soft clipper (dense, held at the ceiling) and 4 LU louder
+    //  track 3: right side 3 dB down (imbalance); its last 3 s are hiss at about -57 dBFS (gap noise),
+    //           and it ends on that hiss with no fade (abrupt end)
+    const double fs = 44100;
+    const int len = int(fs * 25), n = len * 3;
+    auto m = music(n, fs, 7);
+    std::vector<double> l(static_cast<size_t>(n)), r(static_cast<size_t>(n));
+    std::srand(11);
+    for (int i = 0; i < n; ++i) {
+        const double t = i / fs;
+        double v = m[size_t(i)], vl = v, vr = v;
+        if (t < 25.0) {
+            if (t >= 5.0 && t < 7.0) { const double b = 0.25 * std::sin(2 * M_PI * 60.0 * t); vl += b; vr -= b; }
+        } else if (t < 50.0) {
+            vl = vr = 0.9 * std::tanh(60.0 * v);
+        } else {
+            vl = v;
+            vr = v * std::pow(10.0, -3.0 / 20.0);
+            if (t >= 72.0) vl = vr = 0.0014 * ((std::rand() % 2001) / 1000.0 - 1.0) * 1.7;
+        }
+        l[size_t(i)] = vl;
+        r[size_t(i)] = vr;
+    }
+    dsp::ProgramAnalyzer an;
+    an.prepare(fs, {{0.0, 25.0}, {25.0, 50.0}, {50.0, 75.0}});
+    for (int off = 0; off < n; off += 777) an.process(l.data() + off, r.data() + off, std::min(777, n - off));
+    auto res = an.finish();
+    dsp::addAlbumNotes(res);
+    auto count = [&](dsp::Problem::Kind k, int track) {
+        int c = 0;
+        for (auto& p : res.problems) c += p.kind == k && p.track == track;
+        return c;
+    };
+    CHECK(count(dsp::Problem::AbruptStart, 1) >= 1);
+    CHECK(count(dsp::Problem::LowPhase, 1) >= 1);
+    CHECK(count(dsp::Problem::LowPhase, 2) == 0 && count(dsp::Problem::LowPhase, 3) == 0);
+    CHECK(count(dsp::Problem::Dense, 2) == 1 && count(dsp::Problem::Dense, 1) == 0 && count(dsp::Problem::Dense, 3) == 0);
+    CHECK(count(dsp::Problem::Pinned, 2) >= 1 && count(dsp::Problem::Pinned, 1) == 0);
+    CHECK(count(dsp::Problem::Imbalance, 3) == 1 && count(dsp::Problem::Imbalance, 1) == 0);
+    NEAR(res.tracks[2].balanceDb, 3.0, 0.8);
+    CHECK(count(dsp::Problem::GapNoise, 3) == 1);
+    NEAR(res.tracks[2].tailSilence, 3.0, 0.3);
+    CHECK(res.tracks[2].gapNoiseDb > -62 && res.tracks[2].gapNoiseDb < -52);
+    CHECK(count(dsp::Problem::Outlier, 2) >= 1);   // louder and denser than the others
+    CHECK(res.tracks[1].plrDb < 6.0 && res.tracks[0].plrDb > 8.0);
+    CHECK(res.tracks[0].bandsDb.size() == res.bandCentres.size() && !res.bandCentres.empty());
+    CHECK(res.map.correlation.size() == res.map.peakDb.size() && res.map.plr.size() == res.map.peakDb.size());
+    CHECK(res.map.specBands > 20 && res.map.spec.size() == size_t(res.map.specBands) * size_t(res.map.spec.size() / size_t(res.map.specBands)));
+    CHECK(res.map.spec.size() / size_t(res.map.specBands) >= 140);   // 75 s at one frame every 0.5 s
+    // A reference much quieter than the album: every loud enough track is noted against it.
+    dsp::ReferenceProfile ref;
+    ref.lufs = res.tracks[0].lufs - 6.0;
+    ref.plrDb = res.tracks[0].plrDb;
+    ref.bandsDb = res.tracks[0].bandsDb;
+    auto withRef = res;
+    withRef.problems.clear();
+    dsp::addAlbumNotes(withRef, {ref});
+    int againstRef = 0;
+    for (auto& p : withRef.problems) againstRef += p.kind == dsp::Problem::Outlier && p.text.find("reference") != std::string::npos;
+    CHECK(againstRef == 3);
+    // Keys stay put when found again, and differ between findings.
+    std::set<std::string> keys;
+    for (auto& p : res.problems) keys.insert(p.key());
+    CHECK(keys.size() == res.problems.size());
+    auto shifted = res;
+    shifted.shift(10.0);
+    CHECK(shifted.tracks[0].start == 10.0 && shifted.offset == 10.0);
+    std::printf("analyser checks: %d findings; track PLR %.1f / %.1f / %.1f dB\n", int(res.problems.size()), res.tracks[0].plrDb,
+                res.tracks[1].plrDb, res.tracks[2].plrDb);
 }
 
 static double rmsDiff(const std::vector<double>& a, const std::vector<double>& b, size_t from, size_t to) {
@@ -909,6 +984,7 @@ static void testLoudnessMatch() {
 int main() {
     testRestoration();
     testAnalyzer();
+    testAnalyzerChecks();
     testNoiseShaping();
     testMsf();
     testValidation();

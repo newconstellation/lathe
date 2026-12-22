@@ -55,7 +55,10 @@ struct Job : juce::ThreadWithProgressWindow {
     bool keep(double p) { setProgress(p); return !threadShouldExit(); }
 };
 
+std::function<void()> gBeforeJob;   // (stops Analyse's background refresh: a job may need the engine)
+
 void runJob(const juce::String& title, std::function<void(Job&)> work, std::function<void(bool)> done) {
+    if (gBeforeJob) gBeforeJob();
     auto* j = new Job(title);
     j->work = std::move(work);
     j->done = std::move(done);
@@ -305,6 +308,9 @@ MainComponent::MainComponent() {
     pqList_.setMultipleSelectionEnabled(true);
     recent_.fromString(props_.getUserSettings()->getValue("recentSessions"));
     warnLaneExport_ = props_.getUserSettings()->getBoolValue("warnLaneExport", true);
+    keepAnalysisFresh_ = props_.getUserSettings()->getBoolValue("keepAnalysisFresh", true);
+    gBeforeJob = [this] { stopBackgroundAnalysis(); };
+    juce::Desktop::getInstance().addGlobalMouseListener(this);
     playColour_ = playBtn_.findColour(juce::TextButton::buttonColourId);
 
     auto& h = pqList_.getHeader();
@@ -430,6 +436,9 @@ MainComponent::MainComponent() {
 }
 
 MainComponent::~MainComponent() {
+    juce::Desktop::getInstance().removeGlobalMouseListener(this);
+    gBeforeJob = nullptr;
+    stopBackgroundAnalysis();
     surfaceWindow_.reset();
     surface_.reset();
 #if JUCE_MAC
@@ -596,6 +605,7 @@ void MainComponent::getCommandInfo(juce::CommandID id, juce::ApplicationCommandI
 }
 
 bool MainComponent::perform(const InvocationInfo& info) {
+    stopBackgroundAnalysis();   // (a command may play, export or edit: the engine must be free)
     const double pos = engine_.positionSeconds();
     switch (info.commandID) {   // during a take, every "play" key ends the take and keeps it
         case cmd::playStop: case cmd::playSource: case cmd::playSourceInOut: case cmd::playSelection: case cmd::playToIn: case cmd::playFromIn:
@@ -902,7 +912,8 @@ bool MainComponent::perform(const InvocationInfo& info) {
         case cmd::toggleEnvelope: envBtn_.triggerClick(); break;
         case cmd::toggleSnap: snapBtn_.triggerClick(); break;
         case cmd::crossfadeEditor: xfadeBtn_.onClick(); break;
-        case cmd::analyse: runAnalysis(); break;
+        case cmd::analyse: runAnalysis(false); break;
+        case cmd::analyseInOut: runAnalysis(true); break;
         case cmd::showAnalysis: showAnalysisWindow(); break;
         case cmd::ddpPlayer: openDdpPlayer(); break;
         case cmd::controlSurfaces: showControlSurfaces(); break;
@@ -1070,7 +1081,7 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&) {
         case 6:
             add({cmd::meterBridge, cmd::resetMeters});
             m.addSeparator();
-            add({cmd::analyse, cmd::showAnalysis, cmd::references});
+            add({cmd::analyse, cmd::analyseInOut, cmd::showAnalysis, cmd::references});
             m.addSeparator();
             add({cmd::ddpPlayer, cmd::verifyDdp, cmd::nullTest});
             m.addSeparator();
@@ -1353,55 +1364,6 @@ void MainComponent::showBatchDialog() {
 // ---------------------------------------------------------------- analysis, references, A/B
 
 namespace {
-class AnalysisView : public juce::Component, private juce::ListBoxModel {
-public:
-    // Close the list while this panel is still whole: a cell being edited at close otherwise
-    // reaches back into a half-destroyed list (a crash on macOS).
-    ~AnalysisView() override { closeList(list_); }
-    AnalysisView(std::shared_ptr<dsp::AnalysisResult> a, std::function<void(double)> locate) : a_(std::move(a)), locate_(std::move(locate)) {
-        summary_.setMultiLine(true);
-        summary_.setReadOnly(true);
-        summary_.setFont(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 12.5f, juce::Font::plain));
-        auto s = juce::String(a_->summary());
-        summary_.setText(s.upToFirstOccurrenceOf("PROBLEMS:", false, false).trimEnd());
-        addAndMakeVisible(summary_);
-        list_.setRowHeight(22);
-        list_.setColour(juce::ListBox::backgroundColourId, colours::panel);
-        addAndMakeVisible(list_);
-        header_.setText(juce::String(int(a_->problems.size())) + " problem(s). Double-click one to go there.", juce::dontSendNotification);
-        header_.setColour(juce::Label::textColourId, colours::text);
-        addAndMakeVisible(header_);
-        setSize(820, 600);
-    }
-    void resized() override {
-        auto r = getLocalBounds().reduced(8);
-        summary_.setBounds(r.removeFromTop(r.getHeight() / 2));
-        r.removeFromTop(6);
-        header_.setBounds(r.removeFromTop(22));
-        list_.setBounds(r);
-    }
-private:
-    int getNumRows() override { return int(a_->problems.size()); }
-    void paintListBoxItem(int row, juce::Graphics& g, int w, int h, bool selected) override {
-        auto& p = a_->problems[size_t(row)];
-        g.fillAll(selected ? colours::accent.withAlpha(0.25f) : colours::panel);
-        g.setColour(p.severe ? colours::error : colours::accent);
-        g.fillEllipse(8, float(h) / 2 - 4, 8, 8);
-        g.setColour(colours::text);
-        g.setFont(13.0f);
-        g.drawText(msfString(p.start), 24, 0, 80, h, juce::Justification::centredLeft);
-        g.drawText(p.track ? "Track " + juce::String(p.track) : juce::String("-"), 110, 0, 70, h, juce::Justification::centredLeft);
-        g.drawText(juce::String(p.describe()), 186, 0, w - 190, h, juce::Justification::centredLeft);
-    }
-    void listBoxItemDoubleClicked(int row, const juce::MouseEvent&) override { if (locate_) locate_(a_->problems[size_t(row)].start); }
-
-    std::shared_ptr<dsp::AnalysisResult> a_;
-    std::function<void(double)> locate_;
-    juce::TextEditor summary_;
-    juce::Label header_;
-    juce::ListBox list_{"Problems", this};
-};
-
 class ReferencePanel : public juce::Component, private juce::ListBoxModel, private juce::Timer {
 public:
     // Close the list while this panel is still whole: a cell being edited at close otherwise
@@ -1561,26 +1523,268 @@ double MainComponent::referenceGainDb(juce::String* explain) const {
     return g + (m - r.lufs);
 }
 
-void MainComponent::runAnalysis() {
-    if (session_.regions.isEmpty()) return;
+struct MainComponent::AnalysisOutcome {
+    std::shared_ptr<Session> session;
+    ExportSettings es;
+    juce::Range<double> range;
+    dsp::AnalysisResult processed, raw;
+    std::vector<dsp::Problem> sources;
+    std::vector<std::pair<juce::String, dsp::ReferenceProfile>> references;   // (cache key, profile)
+    juce::String error;
+    bool cancelled = false;
+};
+
+// Analyse in the background while nothing else is going on, and stop the moment anything is.
+struct MainComponent::BackgroundAnalysis : public juce::Thread {
+    BackgroundAnalysis(std::function<void(std::function<bool(double)>)> w, std::function<void(bool)> d)
+        : juce::Thread("Lathe analysis"), work(std::move(w)), done(std::move(d)) {}
+    ~BackgroundAnalysis() override { stopThread(10000); }
+    void run() override {
+        work([this](double p) { progress = float(p); return !threadShouldExit(); });
+        const bool c = threadShouldExit();
+        auto d = done;
+        juce::MessageManager::callAsync([d, c] { if (d) d(c); });
+    }
+    std::function<void(std::function<bool(double)>)> work;
+    std::function<void(bool)> done;
+    std::atomic<float> progress{0};
+};
+
+std::function<void(std::function<bool(double)>)> MainComponent::analysisWork(std::shared_ptr<AnalysisOutcome> out, juce::Range<double> range) {
     engine_.regionFx().syncAndCapture(session_);
-    auto snapshot = std::make_shared<Session>(session_);
-    auto es = exportSettings();
-    auto proc = std::make_shared<dsp::AnalysisResult>();
-    auto raw = std::make_shared<dsp::AnalysisResult>();
-    auto err = std::make_shared<juce::String>();
-    runJob("Analysing the master and the unprocessed mix...",
-           [this, snapshot, es, proc, raw, err](Job& j) { *err = exporter_.analyseProgram(*snapshot, es, [&](double p) { return j.keep(p); }, *proc, raw.get()); },
-           [this, proc, raw, err](bool) {
-               if (err->isNotEmpty()) { juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Analyse", *err); return; }
-               analysis_ = proc;
-               rawAnalysis_ = raw;
-               analysisStale_ = false;
-               timeline_.setAnalysis(proc, raw);
-               timeline_.setShowLoudness(true);
-               commands_.commandStatusChanged();
+    out->session = std::make_shared<Session>(session_);
+    out->es = exportSettings();
+    out->range = range;
+    // Reference tracks not measured yet (or changed since).
+    juce::Array<juce::File> refFiles;
+    for (auto& r : session_.references)
+        if (r.file.existsAsFile() && analysisRefs_.count(r.file.getFullPathName() + "@" + juce::String(r.file.getLastModificationTime().toMilliseconds())) == 0)
+            refFiles.add(r.file);
+    return [this, out, refFiles](std::function<bool(double)> keep) {
+        auto part = [&](double a, double b) { return [&, a, b](double p) { return keep(a + (b - a) * p); }; };
+        out->error = exporter_.analyseProgram(*out->session, out->es, part(0.0, 0.75), out->processed, &out->raw, out->range);
+        if (out->error.isNotEmpty()) { out->cancelled = out->error == "Cancelled."; return; }
+        juce::AudioFormatManager fm;   // (this thread's own)
+        fm.registerBasicFormats();
+        out->sources = scanSources(fm, *out->session, out->range, part(0.75, 0.95));
+        for (int i = 0; i < refFiles.size(); ++i) {
+            if (!keep(0.95 + 0.05 * i / juce::jmax(1, refFiles.size()))) { out->cancelled = true; return; }
+            dsp::ReferenceProfile rp;
+            if (profileReference(fm, refFiles[i], rp))
+                out->references.push_back({refFiles[i].getFullPathName() + "@" + juce::String(refFiles[i].getLastModificationTime().toMilliseconds()), rp});
+        }
+        out->cancelled = !keep(1.0);
+    };
+}
+
+void MainComponent::applyAnalysis(const AnalysisOutcome& o) {
+    for (auto& [key, rp] : o.references) analysisRefs_[key] = rp;
+    auto proc = std::make_shared<dsp::AnalysisResult>(o.processed);
+    for (auto& p : o.sources) proc->problems.push_back(p);
+    std::vector<dsp::ReferenceProfile> refs;
+    for (auto& r : session_.references)
+        if (auto it = analysisRefs_.find(r.file.getFullPathName() + "@" + juce::String(r.file.getLastModificationTime().toMilliseconds())); it != analysisRefs_.end())
+            refs.push_back(it->second);
+    dsp::addAlbumNotes(*proc, refs);   // (also puts everything in time order)
+    analysis_ = proc;
+    rawAnalysis_ = std::make_shared<dsp::AnalysisResult>(o.raw);
+    analysisRange_ = o.range;
+    // Still current only if nothing changed while it ran.
+    analysisStale_ = juce::JSON::toString(o.session->toVar(), true) != juce::JSON::toString(session_.toVar(), true);
+    timeline_.setAnalysis(analysis_, rawAnalysis_);
+    timeline_.setAnalysisStale(analysisStale_);
+    timeline_.setShowLoudness(true);
+    commands_.commandStatusChanged();
+    refreshAnalysisPanel();
+}
+
+void MainComponent::runAnalysis(bool inOutOnly) {
+    if (session_.regions.isEmpty()) return;
+    juce::Range<double> range;
+    if (inOutOnly) {
+        range = timeline_.selection();
+        if (range.getLength() < 0.5) {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "Analyse In-Out", "Mark an In and an Out first (at least half a second apart).");
+            return;
+        }
+    }
+    stopBackgroundAnalysis();
+    auto out = std::make_shared<AnalysisOutcome>();
+    auto work = analysisWork(out, range);
+    runJob(inOutOnly ? "Analysing the In-Out..." : "Analysing the master, the unprocessed mix and the sources...",
+           [work](Job& j) { work([&](double p) { return j.keep(p); }); },
+           [this, out](bool cancelled) {
+               if (cancelled || out->cancelled) return;
+               if (out->error.isNotEmpty()) { juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Analyse", out->error); return; }
+               applyAnalysis(*out);
                showAnalysisWindow();
            });
+}
+
+void MainComponent::stopBackgroundAnalysis() {
+    if (!bgAnalysis_) return;
+    ++bgGeneration_;
+    bgAnalysis_->signalThreadShouldExit();
+    bgAnalysis_.reset();   // (waits for the current block to finish: milliseconds)
+    refreshAnalysisPanel();
+}
+
+// From the timer: once the session has been left alone for a few seconds with nothing playing,
+// bring an out-of-date analysis up to date in the background.
+void MainComponent::maybeRefreshAnalysis() {
+    if (bgAnalysis_) {
+        if (analysisPanel_) refreshAnalysisPanel();
+        return;
+    }
+    if (!keepAnalysisFresh_ || !analysis_ || !analysisStale_ || !analysisWindow_) return;
+    if (engine_.isPlaying() || engine_.isSourcePlaying() || takeInProgress() || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0) return;
+    if (juce::Time::getMillisecondCounter() - lastEditMs_ < 3000) return;
+    if (juce::Component::getCurrentlyModalComponent() != nullptr) return;
+    auto out = std::make_shared<AnalysisOutcome>();
+    auto range = analysisRange_;
+    if (!range.isEmpty()) range = range.getIntersectionWith({0.0, session_.end()});
+    const int gen = ++bgGeneration_;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    bgAnalysis_ = std::make_unique<BackgroundAnalysis>(analysisWork(out, range), [safe, out, gen](bool cancelled) {
+        if (!safe || gen != safe->bgGeneration_) return;
+        safe->bgAnalysis_.reset();
+        if (cancelled || out->cancelled || out->error.isNotEmpty()) { safe->refreshAnalysisPanel(); return; }
+        safe->applyAnalysis(*out);
+    });
+    bgAnalysis_->startThread(juce::Thread::Priority::low);
+    refreshAnalysisPanel();
+}
+
+void MainComponent::mouseDown(const juce::MouseEvent& e) {
+    // (from every window: a click anywhere but the analysis window itself stops a background refresh)
+    if (bgAnalysis_ && !(analysisWindow_ && analysisWindow_->isParentOf(e.eventComponent)) && e.eventComponent != analysisWindow_.get())
+        juce::MessageManager::callAsync([safe = juce::Component::SafePointer<MainComponent>(this)] { if (safe) safe->stopBackgroundAnalysis(); });
+}
+
+double MainComponent::overTrimNeeded() const {
+    if (!analysis_ || !std::isfinite(analysis_->truePeakDb)) return 0;
+    const double over = analysis_->truePeakDb - (-1.0);   // to a -1 dBTP ceiling
+    return over > 0 ? std::ceil((over + 0.05) * 10.0) / 10.0 : 0.0;
+}
+
+const Region* MainComponent::audibleRegionAt(double t, bool edgeOnly, double tol, bool* atStart) const {
+    for (auto& r : session_.regions) {
+        if (!session_.laneAudible(r.lane)) continue;
+        if (edgeOnly) {
+            if (std::abs(r.start - t) <= tol) { if (atStart) *atStart = true; return &r; }
+            if (std::abs(r.end() - t) <= tol) { if (atStart) *atStart = false; return &r; }
+        } else if (t >= r.start && t < r.end()) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+juce::String MainComponent::fixLabel(const dsp::Problem& p) const {
+    using K = dsp::Problem::Kind;
+    switch (p.kind) {
+        case K::TruePeak:
+        case K::Clip:
+            if (const double x = overTrimNeeded(); x > 0) return "Lower Master " + juce::String(x, 1) + " dB";
+            return {};
+        case K::Repeat:
+        case K::Click:
+            return p.value < 0 ? juce::String() : "Repair";
+        case K::AbruptStart:
+        case K::AbruptEnd:
+            return audibleRegionAt(p.start, true, 0.005) ? "Fade 2 ms" : juce::String();
+        case K::DcOffset:
+            return audibleRegionAt(0.5 * (p.start + p.end), false, 0) ? "Restore..." : juce::String();
+        default: return {};
+    }
+}
+
+void MainComponent::fixFinding(const dsp::Problem& p) {
+    using K = dsp::Problem::Kind;
+    switch (p.kind) {
+        case K::TruePeak:
+        case K::Clip: {
+            const double x = overTrimNeeded();
+            if (x <= 0) return;
+            session_.masterTrimDb = juce::jlimit(-24.0, 6.0, session_.masterTrimDb - x);
+            engine_.setMasterTrimDb(session_.masterTrimDb);
+            sessionChanged();
+            break;
+        }
+        case K::Repeat:
+        case K::Click: {
+            const Region* r = audibleRegionAt(p.start, false, 0);
+            if (!r) return;
+            // Every recording fault and click Analyse found in this region goes into the Repair list.
+            repairRegion_ = r->id;
+            repairItems_.clear();
+            for (auto& q : analysis_->problems) {
+                if ((q.kind != K::Repeat && q.kind != K::Click) || q.value < 0 || session_.dismissedFindings.contains(juce::String(q.key()))) continue;
+                if (q.start < r->start || q.start >= r->end()) continue;
+                RepairSpot sp;
+                sp.pos = r->srcIn + juce::int64(std::llround((q.start - r->start) * r->fileRate));
+                sp.length = juce::jmax<juce::int64>(1, juce::int64(std::llround((q.end - q.start) * r->fileRate)));
+                sp.kind = q.kind == K::Repeat ? "repeated audio" : "click";
+                sp.certain = q.kind == K::Repeat;
+                repairItems_.add({sp, true, false});
+            }
+            repairStatus_ = "From Analyse: the faults and clicks it found in " + r->name + ". Click one to hear it; untick any that are really music.";
+            timeline_.selectRegion(r->id);
+            showRepair();
+            break;
+        }
+        case K::AbruptStart:
+        case K::AbruptEnd: {
+            bool atStart = true;
+            const Region* found = audibleRegionAt(p.start, true, 0.005, &atStart);
+            if (!found) return;
+            for (auto& r : session_.regions)
+                if (r.id == found->id) {
+                    if (atStart) r.fadeIn = juce::jmax(r.fadeIn, 0.002);
+                    else r.fadeOut = juce::jmax(r.fadeOut, 0.002);
+                }
+            sessionChanged();
+            break;
+        }
+        case K::DcOffset:
+            if (const Region* r = audibleRegionAt(0.5 * (p.start + p.end), false, 0)) {
+                timeline_.selectRegion(r->id);
+                showRestore(r->id);
+            }
+            break;
+        default: break;
+    }
+}
+
+void MainComponent::dismissFinding(const dsp::Problem& p, bool dismiss) {
+    const juce::String k(p.key());
+    if (dismiss) session_.dismissedFindings.addIfNotAlreadyThere(k);
+    else session_.dismissedFindings.removeString(k);
+    // (a dismissal is a note about the analysis, not an edit: it doesn't make the analysis stale)
+    lastState_ = juce::JSON::toString(session_.toVar(), true);
+    dirty_ = true;
+    timeline_.repaint();
+    refreshAnalysisPanel();
+}
+
+void MainComponent::refreshAnalysisPanel() {
+    if (!analysisPanel_ || !analysis_) return;
+    AnalysisModel m;
+    m.processed = analysis_;
+    m.raw = rawAnalysis_;
+    m.dismissed = session_.dismissedFindings;
+    const auto disc = session_.toDisc();
+    for (auto& t : disc.tracks) m.trackNames.add(juce::String::fromUTF8(t.text.title.c_str()));
+    m.scope = analysisRange_.isEmpty() ? juce::String("Whole programme")
+                                       : "In-Out " + msfString(analysisRange_.getStart()) + " to " + msfString(analysisRange_.getEnd());
+    if (bgAnalysis_) m.status = "Updating... " + juce::String(juce::roundToInt(bgAnalysis_->progress.load() * 100.0f)) + "%";
+    else if (analysisStale_) m.status = keepAnalysisFresh_ ? "!Out of date: the session changed (updates when you pause for a moment)" : "!Out of date: the session changed since";
+    else m.status = "Up to date";
+    m.masterTrimDb = session_.masterTrimDb;
+    m.keepFresh = keepAnalysisFresh_;
+    for (auto& r : session_.references)
+        m.references += analysisRefs_.count(r.file.getFullPathName() + "@" + juce::String(r.file.getLastModificationTime().toMilliseconds())) ? 1 : 0;
+    analysisPanel_->setModel(m);
 }
 
 void MainComponent::openDdpPlayer() {
@@ -1634,11 +1838,30 @@ void MainComponent::openDdpAsSession(const juce::File& folder) {
 
 void MainComponent::showAnalysisWindow() {
     if (!analysis_) return;
-    auto* v = new AnalysisView(analysis_, [this](double t) { locateDest(juce::jmax(0.0, t - 1.0)); });
-    auto title = juce::String("Analysis") + (analysisStale_ ? " (out of date: the session changed since)" : "");
-    auto* w = new PlainWindow(v, title, false);
-    w->onClose = [this] { juce::MessageManager::callAsync([this] { analysisWindow_.reset(); }); };
+    if (analysisWindow_ && analysisPanel_) { refreshAnalysisPanel(); analysisWindow_->toFront(true); return; }
+    auto* v = new AnalysisPanel();
+    analysisPanel_ = v;
+    v->onLocate = [this](double t) { locateDest(juce::jmax(0.0, t - 1.0)); };
+    v->fixLabel = [this](const dsp::Problem& p) { return fixLabel(p); };
+    v->onFix = [this](const dsp::Problem& p) { fixFinding(p); };
+    v->onDismiss = [this](const dsp::Problem& p, bool d) { dismissFinding(p, d); };
+    v->onAnalyse = [this](bool inOut) { juce::MessageManager::callAsync([this, inOut] { runAnalysis(inOut); }); };
+    v->onKeepFresh = [this](bool on) {
+        keepAnalysisFresh_ = on;
+        props_.getUserSettings()->setValue("keepAnalysisFresh", on);
+        if (!on) stopBackgroundAnalysis();
+        refreshAnalysisPanel();
+    };
+    v->onResetTrim = [this] {
+        session_.masterTrimDb = 0;
+        engine_.setMasterTrimDb(0);
+        sessionChanged();
+        refreshAnalysisPanel();
+    };
+    auto* w = new PlainWindow(v, "Analysis", false);
+    w->onClose = [this] { juce::MessageManager::callAsync([this] { stopBackgroundAnalysis(); analysisWindow_.reset(); }); };
     analysisWindow_.reset(w);
+    refreshAnalysisPanel();
 }
 
 void MainComponent::measureReference(int index) {
@@ -2785,6 +3008,8 @@ void MainComponent::runNullTest() {
 // ---------------------------------------------------------------- session lifecycle
 
 void MainComponent::sessionChanged(bool undoable) {
+    stopBackgroundAnalysis();
+    lastEditMs_ = juce::Time::getMillisecondCounter();
     engine_.regionFx().syncAndCapture(session_);
     if (fxWindow_ && !session_.findRegion(fxWindowRegion_)) fxWindow_.reset();
     session_.pluginChainState = engine_.chain().getState();
@@ -2888,8 +3113,10 @@ void MainComponent::refreshAll() {
 void MainComponent::newSession() {
     engine_.stop();
     engine_.clearReference();
+    stopBackgroundAnalysis();
     analysis_.reset();
     rawAnalysis_.reset();
+    analysisRange_ = {};
     timeline_.setAnalysis(nullptr, nullptr);
     endCompare();
     engine_.resetMatch();
@@ -2925,8 +3152,10 @@ bool MainComponent::loadSessionFile(const juce::File& f) {
     }
     engine_.stop();
     engine_.clearReference();
+    stopBackgroundAnalysis();
     analysis_.reset();
     rawAnalysis_.reset();
+    analysisRange_ = {};
     timeline_.setAnalysis(nullptr, nullptr);
     endCompare();
     engine_.resetMatch();
@@ -3161,6 +3390,7 @@ void MainComponent::afterStop() {
 }
 
 void MainComponent::togglePlay() {
+    stopBackgroundAnalysis();
     if (takeInProgress()) { endTake(); return; }   // Play is Stop while recording
     if (engine_.isPlaying() || engine_.isSourcePlaying()) { stopAll(); return; }
     auditionEnd_ = -1;
@@ -3186,6 +3416,7 @@ void MainComponent::togglePlay() {
 }
 
 void MainComponent::playRange(bool source, double from, double to) {
+    stopBackgroundAnalysis();
     if (to <= from) return;
     from = juce::jmax(0.0, from);
     auditionSource_ = source;
@@ -4287,6 +4518,7 @@ void MainComponent::changeListenerCallback(juce::ChangeBroadcaster* src) {
 }
 
 void MainComponent::timerCallback() {
+    maybeRefreshAnalysis();
     double pos = engine_.positionSeconds();
     const double spos = engine_.sourcePosition();
     if (auditionEnd_ >= 0) {

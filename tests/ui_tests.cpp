@@ -7,6 +7,7 @@
 #include "../app/Source/SegmentList.h"
 #include "../app/Source/TimecodeStrip.h"
 #include "../app/Source/RepairPanel.h"
+#include "../app/Source/AnalysisPanel.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -222,6 +223,65 @@ int main() {
             const auto reg = v.regions[0];
             tv.zoomToRange({reg.start, reg.end()});
             CHECK(tv.pixelsPerSecond() * (reg.end() - reg.start) <= 1200.0 && tv.pixelsPerSecond() * (reg.end() - reg.start) > 900.0);
+        }
+        // The Analysis window: every page draws, with and without the unprocessed mix.
+        {
+            const double fs = 44100;
+            const int len = int(fs * 22), n = len * 3;
+            std::vector<double> l(static_cast<size_t>(n)), r(static_cast<size_t>(n)), l2(static_cast<size_t>(n)), r2(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                const double t = i / fs, env = 0.6 + 0.4 * std::sin(0.4 * t);
+                double v = 0;
+                for (int k = 0; k < 6; ++k) v += std::sin(2 * juce::MathConstants<double>::pi * (110.0 * (k + 1) * 1.5) * t + k) / (k + 2);
+                v *= 0.15 * env * (i >= len && i < 2 * len ? 2.0 : 1.0);
+                l2[size_t(i)] = r2[size_t(i)] = v;
+                l[size_t(i)] = r[size_t(i)] = 0.9 * std::tanh(3.0 * v);
+            }
+            auto analyse = [&](const std::vector<double>& a, const std::vector<double>& b) {
+                dsp::ProgramAnalyzer an;
+                an.prepare(fs, {{0.0, 22.0}, {22.0, 44.0}, {44.0, 66.0}});
+                an.process(a.data(), b.data(), n);
+                auto res = std::make_shared<dsp::AnalysisResult>(an.finish());
+                dsp::addAlbumNotes(*res);
+                return res;
+            };
+            auto proc = analyse(l, r), raw = analyse(l2, r2);
+            AnalysisPanel ap;
+            AnalysisModel m;
+            m.processed = proc;
+            m.raw = raw;
+            m.scope = "Whole programme";
+            m.status = "Up to date";
+            m.trackNames = {"Overture", "Long Movement", "Coda"};
+            m.masterTrimDb = -0.4;
+            if (!proc->problems.empty()) m.dismissed.add(juce::String(proc->problems[0].key()));
+            int fixes = 0;
+            ap.fixLabel = [&](const dsp::Problem& p) { ++fixes; return p.kind == dsp::Problem::TruePeak ? juce::String("Lower Master 0.5 dB") : juce::String(); };
+            ap.setModel(m);
+            CHECK(ap.model().processed == proc && ap.model().trackNames.size() == 3);
+            snap(ap, "analysis-findings");
+            // The other pages (pressed the way a click would).
+            std::function<juce::Button*(juce::Component&, const juce::String&)> findButton = [&](juce::Component& c, const juce::String& text) -> juce::Button* {
+                for (auto* ch : c.getChildren()) {
+                    if (auto* b = dynamic_cast<juce::Button*>(ch); b && b->getButtonText() == text) return b;
+                    if (auto* b = findButton(*ch, text)) return b;
+                }
+                return nullptr;
+            };
+            for (auto* page : {"Tracks", "Graphs", "What the mastering did"}) {
+                auto* b = findButton(ap, page);
+                CHECK(b != nullptr);
+                if (b && b->onClick) b->onClick();
+                snap(ap, juce::String("analysis-") + juce::String(page).toLowerCase().replaceCharacter(' ', '-'));
+            }
+            if (auto* b = findButton(ap, "Findings"); b && b->onClick) b->onClick();
+            ap.setSize(760, 520);
+            snap(ap, "analysis-small");
+            m.raw = nullptr;
+            m.status = "!Out of date: the session changed";
+            ap.setModel(m);
+            snap(ap, "analysis-no-raw");
+            std::printf("analysis window: %d findings, %d tracks\n", int(proc->problems.size()), int(proc->tracks.size()));
         }
         // The Repair window: its list keeps ticks, counts them, and closes cleanly.
         {

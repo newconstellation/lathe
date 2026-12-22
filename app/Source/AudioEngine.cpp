@@ -94,6 +94,7 @@ void AudioEngine::loadSessionImpl(const Session& s, const Session* alternate) {
     transport_.stop();
     transport_.setSource(nullptr);
     surround_ = s.programmeChannels() == 6;
+    setMasterTrimDb(s.masterTrimDb);
     const int chans = surround_ && programmeOutputs() >= 6 ? 6 : 2;
     playChannels_ = chans;
     // Prints made through External Gear travel beside the programme on stereo pairs of their own,
@@ -549,6 +550,8 @@ int AudioEngine::runChain(juce::AudioBuffer<float>& b, int start, int n) {
     const int buses = juce::jmin(busCount_.load(), PluginChain::kMaxBuses, juce::jmax(0, (b.getNumChannels() - 2) / 2));
     for (int k = 0; k < buses; ++k) anchors[k] = busAnchor_[size_t(k)];
     chain_.process(b, start, n, anchors, buses);
+    if (const float g = masterTrim_.load(); g != 1.0f)
+        for (int ch = 0; ch < juce::jmin(2, b.getNumChannels()); ++ch) b.applyGain(ch, start, n, g);
     return buses;
 }
 

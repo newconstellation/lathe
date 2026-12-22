@@ -68,6 +68,8 @@ enum : juce::CommandID {
     zoomRegion = 0x1740, lanesTaller, lanesShorter, lanesReset,
     alignRegions = 0x14f0, setSyncPoint,
     warnLaneExport = 0x10b0,
+    // Added in 0.17
+    analyseInOut = 0x1510,
 };
 }  // namespace cmd
 

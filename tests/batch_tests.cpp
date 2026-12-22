@@ -8,6 +8,7 @@
 #include "../app/Source/Paperwork.h"
 #include "../app/Source/Restore.h"
 #include "../app/Source/Repair.h"
+#include "../app/Source/AnalysisExtras.h"
 #include "../core/util/FlacTags.h"
 
 #include <cstdio>
@@ -380,6 +381,113 @@ int main() {
         CHECK(std::abs(proc.length - 8.0) < 0.05);
         CHECK(proc.map.shortTerm.size() >= 79);
         std::printf("analysis: %.2f LUFS, %d hops, %d problems\n", proc.lufs, int(proc.map.shortTerm.size()), int(proc.problems.size()));
+    }
+
+    // ---- Analyse, 0.17: master trim, In-Out, source checks, recording faults, references ----
+    {
+        auto a = noiseFile(dir, "an2.wav", 44100, 6.0, 19);
+        Session s;
+        std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(a));
+        s.append(s.makeRegion(a, r->sampleRate, r->lengthInSamples), 2.0);
+        Exporter ex(engine);
+        dsp::AnalysisResult base, trimmed, raw2, part;
+        CHECK(ex.analyseProgram(s, {}, [](double) { return true; }, base, nullptr).isEmpty());
+        s.masterTrimDb = -6.0;
+        CHECK(ex.analyseProgram(s, {}, [](double) { return true; }, trimmed, &raw2).isEmpty());
+        std::printf("master trim -6 dB: %.2f -> %.2f LUFS (unprocessed %.2f)\n", base.lufs, trimmed.lufs, raw2.lufs);
+        CHECK(std::abs((base.lufs - trimmed.lufs) - 6.0) < 0.05);   // the trim is after the plugins...
+        CHECK(std::abs(raw2.lufs - base.lufs) < 0.05);               // ...so the unprocessed mix doesn't have it
+        // Exports carry it too.
+        {
+            auto out = dir.getChildFile("trimmed.wav");
+            ExportSettings es;
+            CHECK(ex.exportProgramWav(s, out, 32, es, [](double) { return true; }).isEmpty());
+            std::unique_ptr<juce::AudioFormatReader> tr(fm.createReaderFor(out)), orig(fm.createReaderFor(a));
+            juce::AudioBuffer<float> x(2, 1000), y(2, 1000);
+            tr->read(&x, 0, 1000, 44100 * 3, true, true);
+            orig->read(&y, 0, 1000, 44100 * 1, true, true);
+            double worst = 0;
+            for (int i = 0; i < 1000; ++i) worst = std::max(worst, double(std::abs(x.getSample(0, i) - 0.5011872f * y.getSample(0, i))));
+            CHECK(worst < 1e-5);
+        }
+        s.masterTrimDb = 0;
+        // Just the In-Out: times stay timeline times.
+        CHECK(ex.analyseProgram(s, {}, [](double) { return true; }, part, nullptr, {3.0, 6.0}).isEmpty());
+        CHECK(std::abs(part.offset - 3.0) < 1e-9 && std::abs(part.length - 3.0) < 0.02);
+        CHECK(part.tracks.size() == 1 && std::abs(part.tracks[0].start - 3.0) < 1e-6 && std::abs(part.tracks[0].end - 6.0) < 1e-6);
+        CHECK(std::abs(part.lufs - base.lufs) < 1.0);
+        CHECK(ex.analyseProgram(s, {}, [](double) { return true; }, part, nullptr, {3.0, 3.2}).isNotEmpty());   // too short to judge
+
+        // Source files: padded 16-bit, MP3-like cutoff, nothing above 20 kHz in a 96 kHz file.
+        auto writeFile = [&](const juce::String& name, double rate, int bits, const std::function<float(int, int)>& gen, double sec) {
+            auto f = dir.getChildFile(name);
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::OutputStream> os(f.createOutputStream().release());
+            std::unique_ptr<juce::AudioFormatWriter> w(wav.createWriterFor(os.get(), rate, 2, bits, {}, 0));
+            os.release();
+            juce::AudioBuffer<float> b(2, int(rate * sec));
+            for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < b.getNumSamples(); ++i) b.setSample(ch, i, gen(ch, i));
+            w->writeFromAudioSampleBuffer(b, 0, b.getNumSamples());
+            return f;
+        };
+        juce::Random rnd(5);
+        auto padded = writeFile("padded.wav", 44100, 24, [&](int, int) { return std::round((rnd.nextFloat() - 0.5f) * 0.5f * 32768.0f) / 32768.0f; }, 3.0);
+        auto tones = [](double rate, double top) {
+            return [rate, top](int ch, int i) {
+                double v = 0;
+                for (int k = 0; k < 40; ++k) {
+                    const double f = 100.0 * std::pow(top / 100.0, k / 39.0);
+                    v += std::sin(2.0 * juce::MathConstants<double>::pi * f * i / rate + k * 1.3 + ch) / 40.0;
+                }
+                return float(0.5 * v);
+            };
+        };
+        auto lossy = writeFile("lossy.wav", 44100, 24, tones(44100, 15000), 3.0);
+        auto upsampled = writeFile("up96.wav", 96000, 24, tones(96000, 18000), 3.0);
+        auto full = writeFile("full96.wav", 96000, 24, tones(96000, 40000), 3.0);
+        const auto vPad = checkSourceFile(fm, padded), vNoise = checkSourceFile(fm, a), vLossy = checkSourceFile(fm, lossy);
+        const auto vUp = checkSourceFile(fm, upsampled), vFull = checkSourceFile(fm, full);
+        CHECK(vPad.sixteenBitInBigger && !vNoise.sixteenBitInBigger);
+        CHECK(vLossy.lossyCutoff && !vNoise.lossyCutoff && !vPad.lossyCutoff);
+        CHECK(vUp.emptyAboveTwenty && !vFull.emptyAboveTwenty);
+        std::printf("source checks: %s / %s / %s\n", vPad.notes.joinIntoString("; ").toRawUTF8(), vLossy.notes.joinIntoString("; ").toRawUTF8(),
+                    vUp.notes.joinIntoString("; ").toRawUTF8());
+
+        // A recording fault in a region shows up at its timeline time, in the right track.
+        {
+            const int n = 44100 * 8, at = 200000;
+            juce::AudioBuffer<float> clean(2, n);
+            auto gen = tones(44100, 4000);
+            for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < n; ++i) clean.setSample(ch, i, gen(ch, i));
+            for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < 12; ++i) clean.setSample(ch, at + i, clean.getSample(ch, at + i - 65536));
+            auto f = writeFile("faulty.wav", 44100, 32, [&](int ch, int i) { return clean.getSample(ch, i); }, 8.0);
+            Session fs;
+            fs.append(fs.makeRegion(f, 44100, n), 2.0);
+            fs.append(fs.makeRegion(padded, 44100, 44100 * 3), 2.0);
+            auto found = scanSources(fm, fs, {}, {});
+            int repeats = 0, sources = 0;
+            for (auto& p : found) {
+                if (p.kind == dsp::Problem::Repeat) {
+                    ++repeats;
+                    CHECK(std::abs(p.start - (fs.regions[0].start + double(at) / 44100.0)) < 0.001);
+                    CHECK(p.track == 1);
+                }
+                sources += p.kind == dsp::Problem::Source;
+            }
+            CHECK(repeats == 1);
+            CHECK(sources == 1);   // the padded file (once, however many times it is used)
+            // Repaired, it is no longer reported.
+            auto& reg = fs.regions.getReference(0);
+            reg.patches.add({juce::int64(at), 12, "x.wav", 0});
+            int after = 0;
+            for (auto& p : scanSources(fm, fs, {}, {})) after += p.kind == dsp::Problem::Repeat;
+            CHECK(after == 0);
+        }
+        // A reference measured like the master.
+        dsp::ReferenceProfile rp;
+        CHECK(profileReference(fm, a, rp));
+        std::printf("reference: %.1f LUFS, PLR %.1f dB, %d bands\n", rp.lufs, rp.plrDb, int(rp.bandsDb.size()));
+        CHECK(std::isfinite(rp.lufs) && rp.bandsDb.size() >= 9 && rp.plrDb > 1);
     }
 
     // ---- Reference A/B in the audio callback: crossfades to the reference, at its gain.

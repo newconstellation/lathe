@@ -106,8 +106,9 @@ public:
                             const Keep& keepGoing);
     // Full programme analysis of the CD master (44.1 kHz, before dither): loudness map,
     // per-track stats and problems. With `raw`, also analyses the unprocessed mix (no plugins).
+    // A non-empty `range` analyses just that stretch of the timeline (the results keep timeline times).
     juce::String analyseProgram(const Session& s, const ExportSettings& es, const Keep& keepGoing, dsp::AnalysisResult& processed,
-                                dsp::AnalysisResult* raw);
+                                dsp::AnalysisResult* raw, juce::Range<double> range = {});
     // Loudness / true peak / overs for the CD master, without writing anything.
     juce::String analyse(const Session& s, const ExportSettings& es, const Keep& keepGoing, QcReport& qc);
 

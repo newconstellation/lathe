@@ -205,6 +205,10 @@ public:
     juce::Array<Srp> srps;
     juce::Array<GainNode> gainNodes;
     bool gainBypass = false;
+    // Gain after the master plugins (playback and every export): Analyse's "lower the master" fix.
+    double masterTrimDb = 0;
+    // Analyse findings the user has dismissed (dsp::Problem::key()).
+    juce::StringArray dismissedFindings;
     bool lockGain = false;        // global: every gain node stays put and can't be changed
     juce::Array<int> lanesOff;    // lanes set to None: edits, pastes and ripples leave them alone
     // What is heard, and so what is exported: muted lanes are silent; when any lane is soloed only
