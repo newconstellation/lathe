@@ -37,11 +37,39 @@ jobs:
         timeout-minutes: 15
         continue-on-error: true
         run: |
-          for name in lathe_render_tests lathe_batch_tests lathe_ui_tests; do
-            T=$(find build -name "$name" -type f -perm -u+x | grep Release | head -1)
-            echo "==== $name"
-            lldb --batch -o run -k "bt 40" -k "frame variable" -k quit -- "$T" 2>&1 | tail -120
+          # macOS keeps a report of the crash itself (with every thread's stack): show it first.
+          found=0
+          for d in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+            for f in $(ls -t "$d"/lathe_* 2>/dev/null | head -3); do
+              found=1
+              echo "==== $f"
+              python3 - "$f" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1]).read()
+          try:
+              head, body = raw.split("\n", 1)
+              r = json.loads(body)
+              imgs = r.get("usedImages", [])
+              print("exception:", r.get("exception"), "termination:", r.get("termination", {}).get("indicator"))
+              asi = r.get("asi")
+              if asi: print("message:", asi)
+              for i, t in enumerate(r.get("threads", [])):
+                  mark = " (CRASHED)" if t.get("triggered") else ""
+                  if not t.get("triggered") and i > 0 and not t.get("name"): continue
+                  print(f"--- thread {i} {t.get('name', '')}{mark}")
+                  for fr in t.get("frames", [])[:40]:
+                      img = imgs[fr.get("imageIndex", 0)].get("name", "?") if fr.get("imageIndex") is not None and fr.get("imageIndex") < len(imgs) else "?"
+                      print(f"  {img:28.28} {fr.get('symbol', '?')} +{fr.get('symbolLocation', '')}")
+          except Exception as e:
+              print(raw[:20000])
+          PY
+            done
           done
+          if [ "$found" = 0 ]; then
+            echo "No crash report; running the failing test again under the debugger."
+            T=$(find build -name lathe_batch_tests -type f -perm -u+x | grep Release | head -1)
+            lldb --batch -o run -k "bt all" -k quit -- "$T" 2>&1 | tail -200
+          fi
 
       - name: Scan helper test (console helper)
         continue-on-error: true
